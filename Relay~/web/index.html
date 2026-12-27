@@ -8,6 +8,9 @@
   <link rel="icon" href="data:,">
   <title>PlayLink</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="share.css">
+  <script defer src="share.js"></script>
+  <script defer src="capture.js"></script>
   <script defer src="client.js"></script>
 </head>
 <body>
@@ -54,10 +57,19 @@
       <strong>PlayLink</strong>
       <span class="live">Live</span>
       <span id="inputMode" role="status">View only</span>
+      <button id="captureQuick" hidden>
+        <span id="quickText"></span>
+      </button>
     </div>
     <canvas id="game" aria-label="Live Unity Game View"></canvas>
     <aside id="controls">
       <div class="actions">
+        <button id="captureToggle" aria-label="Capture gameplay" aria-haspopup="dialog" aria-controls="capturePanel" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3m0 8v3a2 2 0 0 1-2 2h-3m-8 0H5a2 2 0 0 1-2-2v-3"/>
+            <circle cx="12" cy="12" r="4.5" fill="currentColor" stroke="none"/>
+          </svg>
+        </button>
         <button id="sound" aria-label="Game audio" aria-pressed="false" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M3 9h4l5-4v14l-5-4H3Z"/>
@@ -95,5 +107,62 @@
       </div>
     </aside>
   </section>
+  <dialog id="capturePanel" aria-labelledby="captureTitle">
+    <div class="captureHeader">
+      <h2 id="captureTitle">Capture gameplay</h2>
+      <button id="closeCapture" aria-label="Back to game" autofocus>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div id="captureOptions">
+      <div id="recordControls">
+        <div id="recordSettings">
+          <div class="captureActions">
+            <button id="armReplay" class="primary">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9a8.5 8.5 0 1 1 1 8m-1-8V4m0 5h5m3-2v5l3 2"/></svg>
+              Enable replay
+            </button>
+            <button id="recordNow">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4" fill="currentColor" stroke="none"/></svg>
+              Record now
+            </button>
+          </div>
+          <p>Replay keeps up to 30 seconds in memory. Record now starts a clip of up to 2 minutes.</p>
+          <label class="captureOption">Show touches in videos<input type="checkbox" id="drawTouches" autocomplete="off"></label>
+          <label class="captureOption">
+            <span>Include game audio<small id="soundHint">Turn on the speaker in the toolbar first.</small></span>
+            <input type="checkbox" id="includeAudio" autocomplete="off" disabled>
+          </label>
+        </div>
+        <div id="recordActive" hidden>
+          <p id="recordDetails"></p>
+          <div class="captureActions">
+            <button id="finishClip" class="primary">Save last 30s</button>
+            <button id="cancelCapture">Stop &amp; clear</button>
+          </div>
+        </div>
+      </div>
+      <p id="noEncoder" hidden>Video recording needs FFmpeg on the host.</p>
+      <button id="screenshot">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h3l2-3h6l2 3h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z"/><circle cx="12" cy="13" r="3.5"/></svg>
+        Take screenshot
+      </button>
+      <p id="flipHint" hidden>Screenshots use the original Game View orientation.</p>
+      <p class="captureNote">Only the Game View is captured. Leaving this page clears unsaved captures.</p>
+    </div>
+    <div id="capturePreview" hidden>
+      <img id="imagePreview" alt="Captured Game View" hidden>
+      <video id="videoPreview" controls playsinline disablepictureinpicture preload="metadata" hidden></video>
+      <p id="previewDetails"></p>
+      <div class="captureActions">
+        <a id="phoneDownload" class="primary" download>Download</a>
+        <button id="saveLaptop">Save to laptop</button>
+      </div>
+      <p class="captureNote"><strong id="stillRecording"></strong>Preview expires in 5 minutes. Save before switching apps.</p>
+      <div id="review"></div>
+      <button id="discardPreview">Discard preview</button>
+    </div>
+    <p id="captureNotice" role="status" hidden></p>
+  </dialog>
 </body>
 </html>

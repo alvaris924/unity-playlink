@@ -73,5 +73,8 @@ export function matches(record, session, id) {
   return !!record && !!session && validId(id) && session.id === id && record.id === id &&
     ['local','direct','https'].includes(session.transport) &&
     ['view','touch'].includes(session.mode) && typeof session.audio === 'boolean' &&
+    typeof session.capture === 'boolean' && typeof session.recording === 'boolean' &&
+    (!session.capture || session.mode === 'touch') && (!session.recording || session.capture) &&
+    record.capture === session.capture && record.recording === session.recording &&
     record.transport === session.transport && record.mode === session.mode && record.audio === session.audio;
 }

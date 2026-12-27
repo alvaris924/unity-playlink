@@ -24,7 +24,7 @@ function packet(data) {
   return Buffer.concat([header, Buffer.from(data)]);
 }
 
-async function session(t, audio = false) {
+async function session(t, audio = false, capture = false) {
   const temp = fs.realpathSync(tmpdir());
   const cwd = fs.realpathSync(fs.mkdtempSync(join(temp, 'PlayLink session ')));
   assert.equal(dirname(cwd), temp);
@@ -38,7 +38,7 @@ async function session(t, audio = false) {
     { ...options, timeout: 8000 })).stdout;
   const query = async action => JSON.parse(await cli(action));
   const child = spawn(process.execPath, [supervisor, 'run', '--id', id,
-    '--owner-pid', String(process.pid), '--transport', 'local', '--mode', 'touch', ...(audio ? ['--audio'] : [])], options);
+    '--owner-pid', String(process.pid), '--transport', 'local', '--mode', 'touch', ...(audio ? ['--audio'] : []), ...(capture ? ['--capture'] : [])], options);
   let log = '', editor, phone;
   child.stdout.on('data', chunk => { log += chunk; });
   child.stderr.on('data', chunk => { log += chunk; });
@@ -87,6 +87,8 @@ async function session(t, audio = false) {
   const status = await query('status');
   assert.equal(status.state, 'ready');
   assert.equal(status.audio, audio);
+  assert.equal(status.capture, capture);
+  assert.equal(status.recording, false);
   assert.equal(status.fps, 24);
   assert.equal(status.maxEdge, 960);
   assert.equal(status.quality, 70);
@@ -95,7 +97,7 @@ async function session(t, audio = false) {
     async verifyPermissions() {
       for (const file of [invitePath, bridgePath, join(dir,'status.json')]) {
         const original = fs.readFileSync(file, 'utf8');
-        for (const change of [{mode:'view'}, {audio:!audio}, {transport:'direct'}, {id:randomBytes(16).toString('hex')}]) {
+        for (const change of [{mode:'view'}, {audio:!audio}, {capture:!capture}, {recording:true}, {transport:'direct'}, {id:randomBytes(16).toString('hex')}]) {
           fs.writeFileSync(file,JSON.stringify({...JSON.parse(original),...change}));
           try { assert.ok(!(await query('link')).url, 'Never expose an unverified link'); }
           finally { fs.writeFileSync(file, original); }
@@ -145,7 +147,7 @@ test('the host can stop a ready session before a viewer connects', { timeout: 30
 });
 
 test('host and relay permissions must agree before handing out an audio invitation', {timeout:45000}, async t => {
-  const s = await session(t, true);
+  const s = await session(t, true, true);
   await s.verifyPermissions();
   await s.localStop();
   await s.verifyClosed();

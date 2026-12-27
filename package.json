@@ -1,8 +1,8 @@
 {
   "name": "com.playlink.unity",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "displayName": "PlayLink",
-  "description": "Private Unity Game View playtests with adaptive video, optional game sound and virtual touch input. Editor only.",
+  "description": "Private Unity Game View playtests with touch, audio, instant replay, and reviewed bug reports. Editor only.",
   "unity": "6000.0",
   "keywords": [
     "playtest",

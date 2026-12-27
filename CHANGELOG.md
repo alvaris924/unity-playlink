@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Add host-approved screenshots, opt-in 30-second replay and manual MP4 recording for touch sessions. Video needs a local FFmpeg installation.
+- Include game sound and visible touch markers on request. Keep optional browser voice memos separate and local.
+- Preview a capture, download it on the viewer or save a copy on the host. Clear unsaved captures on disconnect.
+- Create a JPEG bug report for ChatGPT or Claude from selected images, timestamps, frame rates and a checked note. Mask private areas and approve the exact image before using the device share sheet or saving the report.
+- Verify capture permissions against the active session before revealing a link.
+
 ## 0.2.0
 
 - Keep virtual touch input working when the host Editor is unfocused. Restore local input routing on disconnect.

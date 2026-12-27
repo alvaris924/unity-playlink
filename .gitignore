@@ -33,6 +33,15 @@ node_modules/
 *.jpg
 *.mp4
 *.webm
+*.m4a
+*.wav
+*.ogg
+*.mov
+*.jpeg
+*.mp3
+*.aac
+*.webp
+*.avi
 *.tmp
 session.json
 bridge.json
