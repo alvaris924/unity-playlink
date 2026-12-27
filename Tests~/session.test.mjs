@@ -24,7 +24,7 @@ function packet(data) {
   return Buffer.concat([header, Buffer.from(data)]);
 }
 
-async function session(t) {
+async function session(t, audio = false) {
   const temp = fs.realpathSync(tmpdir());
   const cwd = fs.realpathSync(fs.mkdtempSync(join(temp, 'PlayLink session ')));
   assert.equal(dirname(cwd), temp);
@@ -38,7 +38,7 @@ async function session(t) {
     { ...options, timeout: 8000 })).stdout;
   const query = async action => JSON.parse(await cli(action));
   const child = spawn(process.execPath, [supervisor, 'run', '--id', id,
-    '--owner-pid', String(process.pid), '--transport', 'local', '--mode', 'touch'], options);
+    '--owner-pid', String(process.pid), '--transport', 'local', '--mode', 'touch', ...(audio ? ['--audio'] : [])], options);
   let log = '', editor, phone;
   child.stdout.on('data', chunk => { log += chunk; });
   child.stderr.on('data', chunk => { log += chunk; });
@@ -64,6 +64,7 @@ async function session(t) {
   await until('bridge', () => fs.existsSync(bridgePath));
   const bridge = JSON.parse(fs.readFileSync(bridgePath, 'utf8'));
   assert.equal(bridge.mode, 'touch');
+  assert.equal(bridge.audio, audio);
   editor = net.connect(bridge.port, '127.0.0.1');
   await once(editor, 'connect');
   const commands = [];
@@ -85,8 +86,23 @@ async function session(t) {
   assert.ok(key && !ready.url.includes(bridge.key));
   const status = await query('status');
   assert.equal(status.state, 'ready');
+  assert.equal(status.audio, audio);
+  assert.equal(status.fps, 24);
+  assert.equal(status.maxEdge, 960);
+  assert.equal(status.quality, 70);
   assert.ok(!status.url && !JSON.stringify(status).includes(key));
   return {
+    async verifyPermissions() {
+      for (const file of [invitePath, bridgePath, join(dir,'status.json')]) {
+        const original = fs.readFileSync(file, 'utf8');
+        for (const change of [{mode:'view'}, {audio:!audio}, {transport:'direct'}, {id:randomBytes(16).toString('hex')}]) {
+          fs.writeFileSync(file,JSON.stringify({...JSON.parse(original),...change}));
+          try { assert.ok(!(await query('link')).url, 'Never expose an unverified link'); }
+          finally { fs.writeFileSync(file, original); }
+        }
+      }
+      assert.ok((await query('link')).url === ready.url);
+    },
     async phoneEnd() {
       phone = new WebSocket('ws://' + url.host + '/live', { origin: url.origin });
       const messages = [];
@@ -124,6 +140,13 @@ test('warmup, private phone invitation, live touch and authenticated end', { tim
 
 test('the host can stop a ready session before a viewer connects', { timeout: 30000 }, async t => {
   const s = await session(t);
+  await s.localStop();
+  await s.verifyClosed();
+});
+
+test('host and relay permissions must agree before handing out an audio invitation', {timeout:45000}, async t => {
+  const s = await session(t, true);
+  await s.verifyPermissions();
   await s.localStop();
   await s.verifyClosed();
 });

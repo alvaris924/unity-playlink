@@ -59,6 +59,11 @@ function editor(s,key=s.key) {
   return tcp;
 }
 const jpeg = n=>Buffer.from([255,216,n,255,217]);
+// A single synthetic PCM packet with signed sample values at either end.
+const pcm = Buffer.alloc(644);
+pcm.write('PLA1');
+pcm.writeInt16LE(-32768,4);
+pcm.writeInt16LE(32767,642);
 
 test('loading the player never reveals a session key or consumes the viewer slot',async t=>{
   const s=await setup(t);
@@ -312,4 +317,170 @@ test('only normalized game touches are forwarded, and only a displayed frame per
   assert.equal(s.status().ended,true);
   assert.equal(s.status().viewer,false);
   assert.equal(stops,1);
+});
+
+test('the default relay and non-boolean host settings never enable audio',async t=>{
+  for (const settings of [{},{audio:'true'}]) {
+    const s=await setup(t,'touch',settings);
+    const p=await phone(s);
+    assert.equal((await p.next()).audio,false);
+    const e=editor(s);
+    assert.deepEqual(await e.next(),{type:'watch',active:true});
+    assert.equal((await p.next()).audio,false);
+    e.write(packet(jpeg(1)));
+    await p.next();
+    p.json({type:'ack'});
+    p.json({type:'audio',active:true});
+    const tap={type:'pointer',phase:'down',x:0.4,y:0.2,id:1};
+    p.json(tap);
+    assert.deepEqual(await e.next(),tap);
+    e.write(Buffer.concat([packet(pcm), packet(jpeg(2))]));
+    assert.deepEqual(await p.next(),jpeg(2));
+    assert.equal(s.status().audioActive,false);
+  }
+});
+
+for (const mode of ['touch','view']) {
+  test(mode+' audio requires host permission, a displayed frame and explicit opt-in per connection',async t=>{
+    let stops=0;
+    const s=await setup(t,mode,{audio:true,onEnd:()=>{stops++;}});
+    const e=editor(s);
+    assert.equal((await e.next()).active,false);
+    const p=await phone(s);
+    assert.equal((await p.next()).audio,true);
+    assert.deepEqual(await e.next(),{type:'watch',active:true});
+    const listen={type:'audio',active:true};
+    const mute={type:'audio',active:false};
+    p.json(listen);
+    await drainPhone(p);
+    e.write(Buffer.concat([packet(pcm),packet(jpeg(1))]));
+    assert.deepEqual(await p.next(),jpeg(1));
+    p.json({type:'ack',displayed:false});
+    p.json(listen);
+    await drainPhone(p);
+    assert.equal(s.status().audioActive,false);
+    e.write(packet(jpeg(2)));
+    assert.deepEqual(await p.next(),jpeg(2));
+    p.json({type:'ack'});
+    p.json({type:'audio',active:'yes'});
+    await drainPhone(p);
+    assert.equal(s.status().audioActive,false);
+    p.json({...listen,source:'untrusted'});
+    assert.deepEqual(await e.next(),listen);
+    if (mode==='view') {
+      p.json({type:'end'});
+      p.json({type:'reset'});
+      p.json({type:'pointer',phase:'down',id:1,x:0.5,y:0.5});
+    }
+    p.json(listen);
+    await drainPhone(p);
+    assert.equal(stops,0);
+    const payload=packet(pcm);
+    e.write(payload.subarray(0,6));
+    e.write(Buffer.concat([payload.subarray(6),packet(jpeg(3)),packet(pcm)]));
+    assert.deepEqual(await p.next(),pcm);
+    assert.deepEqual(await p.next(),jpeg(3));
+    assert.deepEqual(await p.next(),pcm);
+    p.json({type:'ack'});
+    p.json(mute);
+    assert.deepEqual(await e.next(),mute);
+    e.write(Buffer.concat([packet(pcm),packet(jpeg(4))]));
+    assert.deepEqual(await p.next(),jpeg(4));
+    p.json({type:'ack'});
+    p.json(listen);
+    assert.deepEqual(await e.next(),listen);
+    p.close();
+    assert.deepEqual(await e.next(),mute);
+    assert.deepEqual(await e.next(),{type:'reset'});
+    assert.deepEqual(await e.next(),{type:'watch',active:false});
+    assert.equal(s.status().audioActive,false);
+    const next=await phone(s);
+    assert.equal((await next.next()).audio,true);
+    assert.deepEqual(await e.next(),{type:'watch',active:true});
+    e.write(Buffer.concat([packet(pcm),packet(jpeg(5))]));
+    assert.deepEqual(await next.next(),jpeg(5));
+    next.json({type:'ack'});
+    await drainPhone(next);
+    e.write(Buffer.concat([packet(pcm),packet(jpeg(6))]));
+    assert.deepEqual(await next.next(),jpeg(6));
+  });
+}
+
+test('audio cannot satisfy warmup and malformed audio ends the editor stream',async t=>{
+  const s=await setup(t,'touch',{warmup:true,audio:true});
+  for (const invalid of [pcm.subarray(0,642),Buffer.concat([pcm,Buffer.alloc(2)]),Buffer.alloc(644)]) {
+    const e=editor(s);
+    assert.equal((await e.next()).active,true);
+    const commands=[];
+    e.on('data',chunk=>commands.push(chunk));
+    const closed=once(e,'close');
+    e.write(Buffer.concat([packet(pcm),packet(invalid)]));
+    await closed;
+    assert.equal(commands.length,0,'audio must not send a warmup-complete command');
+    assert.equal(s.status().editor,false);
+    assert.equal(s.status().frameReady,false);
+  }
+});
+
+test('a stalled viewer drops PCM and an editor reconnect requires a new opt-in',async t=>{
+  let now=0;
+  const s=await setup(t,'view',{audio:true,clock:()=>now});
+  const p=await phone(s);
+  await p.next();
+  const e=editor(s);
+  await e.next();
+  await p.next();
+  e.write(packet(jpeg(1)));
+  await p.next();
+  p.json({type:'ack'});
+  p.json({type:'audio',active:true});
+  assert.equal((await e.next()).type,'audio');
+  e.write(packet(jpeg(2)));
+  await p.next();
+  now+=250;
+  e.end(packet(pcm));
+  assert.equal((await p.next()).state,'waiting');
+  assert.equal(s.status().audioActive,false);
+  const next=editor(s);
+  await next.next();
+  assert.equal((await p.next()).state,'playing');
+  next.write(Buffer.concat([packet(pcm),packet(jpeg(3))]));
+  assert.deepEqual(await p.next(),jpeg(3));
+});
+
+test('only real displayed ACK timing controls the profile, which resets between viewers',async t=>{
+  let now=0;
+  const s=await setup(t,'view',{clock:()=>now});
+  const e=editor(s);
+  await e.next();
+  const p=await phone(s);
+  const initial=await p.next();
+  assert.deepEqual(await e.next(),{type:'watch',active:true});
+  const high={fps:24,maxEdge:960,quality:70};
+  const mobile={fps:18,maxEdge:720,quality:60};
+  const profile=({fps,maxEdge,quality})=>({fps,maxEdge,quality});
+  assert.deepEqual(profile(initial),high);
+  p.json({type:'quality',fps:1,maxEdge:1,quality:1});
+  p.json({type:'ack',elapsed:5000});
+  async function frame(displayed) {
+    e.write(packet(jpeg(1)));
+    assert.deepEqual(await p.next(),jpeg(1));
+    now+=100;
+    p.json({type:'ack',displayed,elapsed:0});
+    await drainPhone(p);
+  }
+  for (let i=0;i<3;i++) await frame(false);
+  await frame(true);
+  await frame(true);
+  assert.deepEqual(profile(s.status()),high);
+  await frame(true);
+  assert.deepEqual(await e.next(),{type:'quality',...mobile});
+  assert.deepEqual(profile(await p.next()),mobile);
+  assert.deepEqual(profile(s.status()),mobile);
+  p.close();
+  assert.deepEqual(await e.next(),{type:'reset'});
+  assert.deepEqual(await e.next(),{type:'watch',active:false});
+  assert.deepEqual(await e.next(),{type:'quality',...high});
+  const next=await phone(s);
+  assert.deepEqual(profile(await next.next()),high);
 });

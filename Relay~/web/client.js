@@ -7,17 +7,19 @@ const ctx = canvas.getContext('2d', { alpha: false });
 const contacts = new Map();
 let socket, reconnectTimer, panelTimer;
 let state = '', mode = 'view', project = '', attempt = 0;
-let generation = 0, decoding = false, pending = null;
+let generation = 0, decoding = -1, pending = null;
 let frameCount = 0, fps = 0, measuringSince = 0;
+let pageHidden = false, blurred = false, frozen = false, wasHidden = document.hidden;
+const hidden = () => pageHidden || blurred || frozen || document.hidden || document.prerendering;
 
-// Strip the invitation from the address bar. Only this history entry needs
-// the key for reconnects and reloads. Never put it in a request URL.
-function remember(key) {
-  try { history.replaceState(key ? { playLinkKey: key } : null, '', location.pathname); }
-  catch { /* Some embedded browsers restrict history while prerendering. */ }
-  return key;
+// The invitation lives only for this page's lifetime. A reload needs a fresh tap.
+let invitation = location.hash.slice(1);
+function clearAddress() {
+  try {
+    if (location.hash || history.state) history.replaceState(null, '', location.pathname);
+    return true;
+  } catch { return false; } // Prerendering can restrict history until activation.
 }
-let invitation = remember(location.hash.slice(1) || history.state?.playLinkKey || '');
 
 function send(data, target = socket) {
   if (target && target.readyState === WebSocket.OPEN) target.send(JSON.stringify(data));
@@ -40,6 +42,7 @@ const messages = {
   busy: ['In use', 'Another device is connected', 'PlayLink will connect when that device leaves.'],
   expired: ['Expired', 'This link has expired', 'Ask the host for a fresh playtest link.'],
   missing: ['Unpaired', 'Open your playtest link', 'Use the full invitation link to join this session.'],
+  restricted: ['Unpaired', 'Open in your browser', 'This window can’t remove the private link from your address bar.'],
   ending: ['Ending', 'Ending playtest', 'Waiting for confirmation…'],
   uncertain: ['Disconnected', 'Couldn’t confirm the end', 'Check with the host before joining again.'],
   ended: ['Ended', 'Playtest ended', 'You can close this tab.'],
@@ -49,13 +52,17 @@ const messages = {
 function show(next) {
   if (next === state) return;
   if (state === 'playing') {
+    // Remove even the last bitmap before the page can be cached or redisplayed.
+    stage.hidden = true;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    byId('lobby').hidden = false;
+    stopAudio();
+    sound.hidden = true;
     resetInput();
     ++generation;
     if (pending) acknowledge(pending);
     pending = null;
     setPanel(false);
-    stage.hidden = true;
-    byId('lobby').hidden = false;
   }
   state = next;
   const [label, headline, detail] = messages[next];
@@ -70,26 +77,38 @@ function show(next) {
   }
 }
 
-function disconnect() {
+function cancelRetry() {
   clearTimeout(reconnectTimer);
-  resetInput();
+  reconnectTimer = null;
+}
+
+function disconnect() {
+  cancelRetry();
+  if (state === 'playing') show('connecting');
   const old = socket;
   socket = null;
   if (old) old.close();
 }
 
 function scheduleRetry() {
-  clearTimeout(reconnectTimer);
-  if (!invitation || document.hidden) return;
+  cancelRetry();
+  if (!invitation || hidden()) return;
   const delay = state === 'busy' ? 3200 : Math.min(500 * 2 ** attempt++, 5000);
-  reconnectTimer = setTimeout(connect, delay);
+  const retry = setTimeout(() => {
+    if (retry === reconnectTimer && invitation && !hidden()) connect();
+  }, delay);
+  reconnectTimer = retry;
 }
 
 function connect() {
   disconnect();
+  if (!clearAddress() && !hidden()) {
+    invitation = '';
+    return show('restricted');
+  }
   if (!invitation) return show('missing');
   if (state !== 'busy' && state !== 'offline') show('connecting');
-  if (document.hidden || document.prerendering) return;
+  if (hidden()) return;
   let connection;
   try {
     connection = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/live');
@@ -100,33 +119,38 @@ function connect() {
   }
   socket = connection;
   let busy = false;
-  connection.binaryType = 'blob';
+  connection.binaryType = 'arraybuffer';
   connection.onopen = () => {
     if (socket !== connection) return;
-    if (document.hidden || document.prerendering) return disconnect();
+    if (hidden()) return disconnect();
     send({ type: 'join', key: invitation });
   };
   connection.onmessage = ({ data }) => {
     if (socket !== connection) return;
     if (typeof data !== 'string') {
-      const frame = { connection, generation, data };
-      if (state !== 'playing' || document.hidden) return acknowledge(frame);
+      // PLA1 is independent of the acknowledged JPEG stream.
+      if (data.byteLength >= 4 && new DataView(data).getUint32(0) === 0x504c4131) {
+        if (data.byteLength === 644) playAudio(new DataView(data));
+        return;
+      }
+      const frame = { connection, generation, data: new Blob([data], { type: 'image/jpeg' }) };
+      if (state !== 'playing' || hidden()) return acknowledge(frame);
       if (pending) acknowledge(pending);
       pending = frame;
-      if (!decoding) drawNext();
+      if (decoding !== generation) drawNext();
       return;
     }
     let status;
     try { status = JSON.parse(data); } catch { return; }
     if (status?.type !== 'status') return;
     if (status.state === 'ended' || status.state === 'expired') {
-      invitation = remember('');
+      invitation = '';
       show(status.state);
       disconnect();
       return;
     }
     if (state === 'ending' || !['waiting', 'playing', 'busy'].includes(status.state)) return;
-    clearTimeout(reconnectTimer);
+    cancelRetry();
     attempt = 0;
     const nextMode = status.mode === 'touch' ? 'touch' : 'view';
     if (mode !== nextMode) {
@@ -139,6 +163,8 @@ function connect() {
     byId('project').textContent = project;
     byId('title').textContent = project || 'PlayLink';
     show(status.state);
+    sound.hidden = state !== 'playing' || status.audio !== true || !AudioEngine;
+    if (sound.hidden) stopAudio();
     updateStats();
     busy = state === 'busy';
     if (busy) scheduleRetry();
@@ -154,6 +180,74 @@ function connect() {
 
 function acknowledge(frame, displayed = false) {
   send(displayed ? { type: 'ack' } : { type: 'ack', displayed: false }, frame.connection);
+}
+
+// Playback is opt-in on each connection. A muted or background page has no
+// audio graph. Disconnecting the output also silences already scheduled audio.
+const AudioEngine = window.AudioContext || window.webkitAudioContext;
+const sound = byId('sound');
+let player = null;
+const canListen = () => !sound.hidden && !stage.hidden && !hidden() &&
+  state === 'playing' && socket?.readyState === WebSocket.OPEN;
+
+function stopAudio() {
+  if (!player) return;
+  const old = player;
+  player = null;
+  sound.setAttribute('aria-pressed', 'false');
+  if (old.active) send({ type: 'audio', active: false });
+  old.output?.disconnect();
+  old.context.onstatechange = null;
+  old.context.close().catch(() => {});
+}
+
+sound.onclick = async () => {
+  setPanel(false);
+  if (player) return stopAudio();
+  if (!canListen()) return;
+  let request;
+  try {
+    const context = new AudioEngine({ latencyHint: 'interactive' });
+    request = player = { context, next: 0, active: false };
+    request.output = context.createGain();
+    request.output.connect(context.destination);
+    await context.resume();
+    if (player !== request) return; // Muted or disconnected during resume.
+    if (!canListen() || context.state !== 'running') return stopAudio();
+    context.onstatechange = () => {
+      if (player === request && context.state !== 'running') stopAudio();
+    };
+    request.active = true;
+    sound.setAttribute('aria-pressed', 'true');
+    send({ type: 'audio', active: true });
+  } catch {
+    if (!request || request === player) {
+      stopAudio();
+      sound.hidden = true;
+    }
+  }
+};
+
+function playAudio(packet) {
+  if (!player?.active || !canListen()) return;
+  const { context, output } = player;
+  const now = context.currentTime;
+  // Start with two packets of headroom. Drop excess bursts instead of building
+  // an ever-growing queue. At most 120 ms of mono PCM is scheduled ahead.
+  if (context.state !== 'running' || player.next > now + 0.1) return;
+  try {
+    const audio = context.createBuffer(1, 320, 16000);
+    const samples = audio.getChannelData(0);
+    for (let i = 0; i < samples.length; i++) {
+      samples[i] = packet.getInt16(4 + 2 * i, true) / 32768;
+    }
+    const node = context.createBufferSource();
+    node.buffer = audio;
+    node.connect(output);
+    const start = player.next > now ? player.next : now + 0.04;
+    node.start(start);
+    player.next = start + audio.duration;
+  } catch { stopAudio(); }
 }
 
 async function decode(blob) {
@@ -173,14 +267,15 @@ async function decode(blob) {
 
 // One decode in progress plus at most one waiting frame, even on a slow phone.
 async function drawNext() {
-  decoding = true;
-  while (pending) {
+  const stream = generation;
+  decoding = stream;
+  while (stream === generation && pending) {
     const frame = pending;
     pending = null;
     let image, displayed = false;
     try {
       image = await decode(frame.data);
-      if (frame.connection !== socket || frame.generation !== generation || document.hidden) continue;
+      if (frame.connection !== socket || frame.generation !== generation || hidden()) continue;
       const changed = canvas.width !== image.width || canvas.height !== image.height;
       if (changed) {
         canvas.width = image.width;
@@ -202,7 +297,7 @@ async function drawNext() {
         updateStats();
       }
     } catch {
-      if (frame.connection === socket && state === 'playing' && stage.hidden) {
+      if (frame.connection === socket && frame.generation === generation && state === 'playing' && stage.hidden) {
         byId('detail').textContent = 'Could not display that frame. Waiting for the next one…';
       }
     } finally {
@@ -210,7 +305,7 @@ async function drawNext() {
       acknowledge(frame, displayed);
     }
   }
-  decoding = false;
+  if (decoding === stream) decoding = -1;
 }
 
 function fit() {
@@ -228,7 +323,7 @@ window.addEventListener('resize', fit);
 
 // Keep the IDs small and stable across drags. Ignore starts in the letterbox.
 function pointer(event) {
-  if (stage.hidden || mode !== 'touch' || state !== 'playing' || document.hidden) return;
+  if (stage.hidden || mode !== 'touch' || state !== 'playing' || hidden()) return;
   const phase = {
     pointerdown: 'down', pointermove: 'move', pointerup: 'up',
     pointercancel: 'cancel', lostpointercapture: 'cancel'
@@ -278,7 +373,7 @@ function setPanel(open, confirming = false) {
 byId('toggle').onclick = () => setPanel(byId('panel').hidden);
 byId('leave').onclick = () => {
   if (mode !== 'view' || state !== 'playing' || stage.hidden || byId('panel').hidden) return;
-  invitation = remember('');
+  invitation = '';
   show('left');
   disconnect();
 };
@@ -287,14 +382,15 @@ byId('end').onclick = () => {
 };
 byId('cancelEnd').onclick = () => setPanel(true);
 byId('confirmEnd').onclick = () => {
-  if (mode !== 'touch' || state !== 'playing' || stage.hidden || document.hidden || byId('confirmation').hidden ||
+  if (mode !== 'touch' || state !== 'playing' || stage.hidden || hidden() || byId('confirmation').hidden ||
       socket?.readyState !== WebSocket.OPEN) return;
   show('ending');
-  invitation = remember('');
+  invitation = '';
   send({ type: 'end' });
   reconnectTimer = setTimeout(endUnconfirmed, 5000);
 };
 function endUnconfirmed() {
+  if (state !== 'ending') return;
   disconnect();
   show('uncertain');
 }
@@ -329,27 +425,54 @@ for (const name of ['fullscreenchange', 'webkitfullscreenchange']) {
   });
 }
 
-function loseFocus() {
-  resetInput();
-  setPanel(false);
-}
-window.addEventListener('blur', loseFocus);
 function joinWhenVisible() {
-  if (invitation && !socket && !document.hidden && !document.prerendering) connect();
+  if (invitation && !socket && !hidden()) connect();
 }
+function suspend() {
+  if (state === 'ending') endUnconfirmed();
+  else disconnect();
+}
+// A browser can keep visibilityState visible while a different tab or window
+// has focus. Stay disconnected across network changes until the user returns.
+window.addEventListener('blur', () => {
+  blurred = true;
+  suspend();
+});
+window.addEventListener('focus', () => {
+  blurred = false;
+  joinWhenVisible();
+});
+document.addEventListener('freeze', () => {
+  frozen = true;
+  suspend();
+});
+document.addEventListener('resume', () => {
+  if (!frozen) return;
+  frozen = false;
+  blurred = false;
+  joinWhenVisible();
+});
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) loseFocus();
+  if (wasHidden && !document.hidden) blurred = false;
+  wasHidden = document.hidden;
+  if (document.hidden) suspend();
   else joinWhenVisible();
 });
 document.addEventListener('prerenderingchange', joinWhenVisible);
 window.addEventListener('pagehide', () => {
-  if (state === 'ending') endUnconfirmed();
-  else disconnect();
+  pageHidden = true;
+  suspend();
 });
-window.addEventListener('pageshow', event => { if (event.persisted) joinWhenVisible(); });
-window.addEventListener('online', () => { if (state === 'offline') connect(); });
+window.addEventListener('pageshow', event => {
+  if (!pageHidden && !event.persisted) return;
+  pageHidden = false;
+  frozen = false;
+  blurred = false;
+  joinWhenVisible();
+});
+window.addEventListener('online', () => { if (state === 'offline') joinWhenVisible(); });
 window.addEventListener('hashchange', () => {
-  invitation = remember(location.hash.slice(1));
+  invitation = location.hash.slice(1);
   show('connecting');
   connect();
 });

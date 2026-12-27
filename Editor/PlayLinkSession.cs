@@ -4,6 +4,7 @@ using System.IO;
 using UnityEditor;
 using PackageInfo = UnityEditor.PackageManager.PackageInfo;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace PlayLink
 {
@@ -15,6 +16,10 @@ namespace PlayLink
         const string Owner = "PlayLink.Active";
         const string Phase = "PlayLink.Phase";
         const string Started = "PlayLink.Started";
+        const string Requested = "PlayLink.Requested";
+        const string Target = "PlayLink.Target";
+        const string Manual = "PlayLink.Manual";
+        const string Signalled = "PlayLink.Signalled";
         const string NodePath = "PlayLink.Node";
         static readonly string Root = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
         static string Id => SessionState.GetString(Owner, "");
@@ -27,9 +32,16 @@ namespace PlayLink
         static double nextUpdate;
         static bool initialized;
         static string message;
+        static int lastScene, firstFrame, sceneCount;
+        static double stableSince;
+        internal static bool GameReady { get; private set; }
+        internal static bool WaitingForGame => Active && State == "streaming" && !GameReady;
 
-        [Serializable] sealed class Result
+        [Serializable] internal sealed class Result
         {
+            public string id = "", mode = "", transport = "", state = "";
+            public bool audio = false;
+            public int fps = 0, maxEdge = 0, quality = 0;
             public string code = "";
             public string url = "";
             public bool viewer = false;
@@ -43,18 +55,89 @@ namespace PlayLink
             set => EditorPrefs.SetString(NodePath, value);
         }
         public static bool Active => Id.Length == 32;
-        public static bool Ready => Active && State == "streaming" && Link.IsRunning &&
-            File.Exists(FileAt("invite.json")) && !File.Exists(FileAt("stop"));
-        public static string Status => Active ? State : message ?? "Idle";
-        public static string Invitation => Ready ? Read("invite.json")?.url : null;
-        internal static bool Connected => Ready && Read("status.json")?.viewer == true;
-        internal static string Deadline
+        public static bool Ready => Invitation != null;
+        public static string Status => !Active ? message ?? "Idle" : WaitingForGame ? "waiting for game" : State;
+
+        static string Permission(string transport, string mode, bool audio) =>
+            transport + "/" + mode + (audio ? "/sound" : "/silent");
+
+        // Never infer the live permission from a window's saved preferences.
+        // Check the active owner and original request even after a domain reload.
+        static bool Matches(Result result)
+        {
+            return result != null && result.id == Id && (result.mode == "touch" || result.mode == "view") &&
+                Permission(result.transport, result.mode, result.audio) == SessionState.GetString(Requested, "");
+        }
+
+        internal static Result VerifiedSession()
+        {
+            if (!Active || State != "streaming" || !Link.IsRunning || File.Exists(FileAt("stop")) ||
+                File.Exists(FileAt("ended.json"))) return null;
+            var status = Read("status.json");
+            return Matches(status) && Matches(Read("bridge.json")) &&
+                status.expires > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() ? status : null;
+        }
+
+        public static string Invitation
         {
             get
             {
-                var data = Active ? Read("status.json") : null;
-                return data?.expires > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(data.expires)
-                    .ToLocalTime().ToString("HH:mm:ss") : "";
+                if (!GameReady || VerifiedSession()?.state != "ready") return null;
+                var invite = Read("invite.json");
+                if (!Matches(invite) || !Uri.TryCreate(invite.url, UriKind.Absolute, out var uri) ||
+                    uri.AbsolutePath != "/play/" || uri.Fragment.Length != 49 || uri.UserInfo.Length != 0 ||
+                    uri.Query.Length != 0 || (invite.transport == "https" ? uri.Scheme != "https" :
+                    uri.Scheme != "http") || (invite.transport == "local" && !uri.IsLoopback)) return null;
+                return invite.url;
+            }
+        }
+
+        // Call from an Editor integration when asynchronous game boot has finished.
+        public static bool MarkGameReady()
+        {
+            if (!Active || !EditorApplication.isPlaying || (State != "streaming" && State != "entering"))
+                return false;
+            SessionState.SetBool(Signalled, true);
+            return true;
+        }
+
+        static void CheckGameReady()
+        {
+            if (GameReady) return;
+            var scene = SceneManager.GetActiveScene();
+            if (EditorApplication.isPaused || !scene.IsValid() || !scene.isLoaded || EditorApplication.isUpdating)
+            {
+                stableSince = 0;
+                return;
+            }
+            if (SessionState.GetBool(Signalled, false)) { GameReady = true; return; }
+            if (SessionState.GetBool(Manual, false)) return;
+            string target = SessionState.GetString(Target, "");
+            if (target.Length > 0)
+            {
+                // GameObject.Find only sees active objects. Do not send the path outside Unity.
+                var marker = GameObject.Find(target);
+                GameReady = marker && marker.activeInHierarchy && marker.scene.isLoaded;
+                return;
+            }
+
+            // With no project signal, require an active presentation and a stable
+            // loaded scene over real time AND advancing frames (also at timeScale 0).
+            double now = EditorApplication.timeSinceStartup;
+            if (lastScene != scene.handle || sceneCount != SceneManager.sceneCount || stableSince == 0)
+            {
+                lastScene = scene.handle;
+                sceneCount = SceneManager.sceneCount;
+                stableSince = now;
+                firstFrame = Time.frameCount;
+                return;
+            }
+            if (now - stableSince < 2 || Time.frameCount - firstFrame < 8) return;
+            if (Camera.allCamerasCount > 0) GameReady = true;
+            else
+            {
+                var canvas = UnityEngine.Object.FindAnyObjectByType<Canvas>();
+                GameReady = canvas && canvas.isActiveAndEnabled;
             }
         }
 
@@ -69,6 +152,7 @@ namespace PlayLink
         {
             try { return JsonUtility.FromJson<Result>(File.ReadAllText(FileAt(name))); }
             catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
             catch (ArgumentException) { return null; }
         }
 
@@ -92,7 +176,11 @@ namespace PlayLink
 
         // Suitable for a project-specific Editor tool after it has selected a
         // safe scene and test account. This package never changes those settings.
-        public static bool Start(string transport = "direct", bool viewOnly = false)
+        public static bool Start(string transport = "direct", bool viewOnly = false) =>
+            StartConfigured(transport, viewOnly, false);
+
+        public static bool StartConfigured(string transport, bool viewOnly, bool gameAudio,
+            string readyObject = "", bool requireSignal = false)
         {
             if (Active) return false;
             if (EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling ||
@@ -122,13 +210,19 @@ namespace PlayLink
                 SessionState.SetString(Started, DateTime.UtcNow.Ticks.ToString());
                 Directory.CreateDirectory(FileAt(""));
                 var mode = viewOnly ? "view" : "touch";
+                SessionState.SetString(Requested, Permission(transport, mode, gameAudio));
+                SessionState.SetString(Target, readyObject?.Trim() ?? "");
+                SessionState.SetBool(Manual, requireSignal);
+                SessionState.EraseBool(Signalled);
+                GameReady = false;
+                stableSince = 0;
                 using (var editor = Process.GetCurrentProcess())
                 using (var relay = Process.Start(new ProcessStartInfo
                 {
                     FileName = node,
                     WorkingDirectory = Root,
                     Arguments = "\"" + script + "\" run --id " + id + " --owner-pid " + editor.Id +
-                        " --transport " + transport + " --mode " + mode,
+                        " --transport " + transport + " --mode " + mode + (gameAudio ? " --audio" : ""),
                     UseShellExecute = false,
                     CreateNoWindow = true
                 }))
@@ -171,6 +265,7 @@ namespace PlayLink
                 {
                     if (!initialized || !Link.IsRunning || !File.Exists(FileAt("bridge.json")))
                         Fail("The game stream closed.");
+                    else CheckGameReady();
                     return;
                 }
                 if (!long.TryParse(SessionState.GetString(Started, ""), out long ticks) ||
@@ -188,7 +283,8 @@ namespace PlayLink
                 case "route": return "Check Tailscale, a paired phone and the selected transport.";
                 case "bind": return "Could not bind the private relay. Check for a session using this port.";
                 case "serve": return "Private HTTPS is unavailable. Check Tailscale Serve or choose direct.";
-                case "timeout": return "No game frame arrived. Keep the Game tab visible and unpaused.";
+                case "timeout": return "Game readiness timed out. Check the ready signal and Game tab.";
+                case "cleanup": return "Close the relay and check permissions on Library/PlayLink. Cleanup was incomplete.";
                 case "expired": return "Session expired.";
                 default: return "Session ended.";
             }
@@ -202,7 +298,7 @@ namespace PlayLink
                 try
                 {
                     ConfigJson = File.ReadAllText(FileAt("bridge.json"));
-                    if (Link.Start())
+                    if (Matches(JsonUtility.FromJson<Result>(ConfigJson)) && Matches(Read("status.json")) && Link.Start())
                     {
                         initialized = true;
                         State = "streaming";
@@ -237,7 +333,19 @@ namespace PlayLink
             try { File.WriteAllText(FileAt("stop"), ""); }
             catch (IOException) { /* Closing the socket also stops the relay. */ }
             catch (UnauthorizedAccessException) { }
+            // Revoke our own local invitation even if the relay exited abruptly.
+            foreach (var name in new[] { "invite.json", "bridge.json" })
+            {
+                try { File.Delete(FileAt(name)); }
+                catch (IOException) { /* The relay independently retries cleanup. */ }
+                catch (UnauthorizedAccessException) { }
+            }
             ConfigJson = null;
+            GameReady = false;
+            SessionState.EraseString(Requested);
+            SessionState.EraseString(Target);
+            SessionState.EraseBool(Manual);
+            SessionState.EraseBool(Signalled);
             initialized = false;
             SessionState.EraseString(Owner);
             SessionState.EraseString(Started);
