@@ -61,8 +61,13 @@ test('startup recovers only stale session secrets, preserving active and unrelat
   assert.ok(!existsSync(join(old,'bridge.json')));
 });
 test('missing permission data never means view only',()=>{
-  const state = {id:id(),mode:'view',transport:'local',audio:false};
+  const state = {id:id(),mode:'view',transport:'local',audio:false,capture:false,recording:false};
   assert.equal(matches(state,state,state.id),true);
   assert.equal(matches({...state,audio:undefined},state,state.id),false);
   assert.equal(matches({...state,mode:''},state,state.id),false);
+  assert.equal(matches({...state,capture:undefined},state,state.id),false);
+  for (const change of [{capture:true},{recording:true}]) {
+    const invalid = {...state,...change};
+    assert.equal(matches(invalid,invalid,state.id),false);
+  }
 });

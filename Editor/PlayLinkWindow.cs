@@ -14,6 +14,7 @@ namespace PlayLink
         [SerializeField] int readiness;
         [SerializeField] string readyObject = "";
         [SerializeField] bool gameAudio;
+        bool allowCapture;
         [SerializeField] bool advanced;
         Vector2 scroll;
 
@@ -45,6 +46,9 @@ namespace PlayLink
                     int actual = System.Array.IndexOf(Transports, session.transport);
                     EditorGUILayout.LabelField("Connection", actual >= 0 ? Labels[actual] : "Unknown");
                     EditorGUILayout.LabelField("Game sound", session.audio ? "Available on request" : "Off");
+                    EditorGUILayout.LabelField("Capture permission", session.recording ? "Screenshots and clips" :
+                        session.capture ? "Screenshots" : "Off");
+                    if (session.capture) EditorGUILayout.HelpBox("This viewer can save captures to your Videos/PlayLink folder and share reviewed images.", MessageType.Warning);
                     if (session.viewer)
                         EditorGUILayout.LabelField("Adaptive video", $"{session.maxEdge}px • {session.fps} fps • JPEG {session.quality}");
                     EditorGUILayout.HelpBox(session.mode == "view" ? "View only. The browser cannot send touches or end Play Mode."
@@ -81,6 +85,25 @@ namespace PlayLink
                 transport = EditorGUILayout.Popup("Connection", transport, Labels);
                 viewOnly = EditorGUILayout.Toggle("View only", viewOnly);
                 gameAudio = EditorGUILayout.Toggle("Allow game sound", gameAudio);
+                if (!viewOnly)
+                {
+                    allowCapture = EditorGUILayout.Toggle("Allow captures", allowCapture);
+                    if (allowCapture)
+                    {
+                        GUILayout.Label("Allow saves to Videos/PlayLink and the viewer's device. Capture starts only on the viewer's request.", EditorStyles.wordWrappedMiniLabel);
+                        string encoder = PlayLinkSession.EncoderExecutable;
+                        GUILayout.Label(encoder.Length == 0 ? "Screenshots only. Choose FFmpeg for clips." :
+                            "Clips enabled with " + Path.GetFileName(encoder), EditorStyles.wordWrappedMiniLabel);
+                        GUILayout.BeginHorizontal();
+                        if (GUILayout.Button("Choose FFmpeg"))
+                        {
+                            var file = EditorUtility.OpenFilePanel("Choose a trusted FFmpeg executable", "", "");
+                            if (!string.IsNullOrEmpty(file)) PlayLinkSession.EncoderExecutable = file;
+                        }
+                        if (encoder.Length > 0 && GUILayout.Button("Reset FFmpeg")) PlayLinkSession.EncoderExecutable = "";
+                        GUILayout.EndHorizontal();
+                    }
+                }
                 readiness = EditorGUILayout.Popup("Game readiness", readiness, Readiness);
                 if (readiness == 1)
                     readyObject = EditorGUILayout.TextField("Active object path", readyObject);
@@ -96,7 +119,7 @@ namespace PlayLink
                 {
                     if (GUILayout.Button("Start playtest", GUILayout.Height(32)))
                         PlayLinkSession.StartConfigured(Transports[transport], viewOnly, gameAudio,
-                            readiness == 1 ? readyObject : "", readiness == 2);
+                            readiness == 1 ? readyObject : "", readiness == 2, allowCapture && !viewOnly);
                 }
                 if (PlayLinkSession.Status != "Idle")
                     GUILayout.Label(PlayLinkSession.Status, EditorStyles.wordWrappedLabel);

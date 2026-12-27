@@ -21,6 +21,7 @@ namespace PlayLink
         const string Manual = "PlayLink.Manual";
         const string Signalled = "PlayLink.Signalled";
         const string NodePath = "PlayLink.Node";
+        const string EncoderPath = "PlayLink.FFmpeg";
         static readonly string Root = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
         static string Id => SessionState.GetString(Owner, "");
         static string State
@@ -40,7 +41,7 @@ namespace PlayLink
         [Serializable] internal sealed class Result
         {
             public string id = "", mode = "", transport = "", state = "";
-            public bool audio = false;
+            public bool audio = false, capture = false, recording = false;
             public int fps = 0, maxEdge = 0, quality = 0;
             public string code = "";
             public string url = "";
@@ -54,19 +55,31 @@ namespace PlayLink
             get => EditorPrefs.GetString(NodePath, "");
             set => EditorPrefs.SetString(NodePath, value);
         }
+        internal static string EncoderExecutable
+        {
+            get
+            {
+                string path = EditorPrefs.GetString(EncoderPath, "");
+                if (path.Length == 0) path = Environment.GetEnvironmentVariable("PLAYLINK_FFMPEG") ?? "";
+                return Path.IsPathFullyQualified(path) && File.Exists(path) ? path : "";
+            }
+            set => EditorPrefs.SetString(EncoderPath, value);
+        }
         public static bool Active => Id.Length == 32;
         public static bool Ready => Invitation != null;
         public static string Status => !Active ? message ?? "Idle" : WaitingForGame ? "waiting for game" : State;
 
-        static string Permission(string transport, string mode, bool audio) =>
-            transport + "/" + mode + (audio ? "/sound" : "/silent");
+        static string Permission(string transport, string mode, bool audio, bool capture, bool recording) =>
+            transport + "/" + mode + (audio ? "/sound" : "/silent") +
+            (capture ? recording ? "/clips" : "/screenshots" : "/no-capture");
 
         // Never infer the live permission from a window's saved preferences.
         // Check the active owner and original request even after a domain reload.
         static bool Matches(Result result)
         {
             return result != null && result.id == Id && (result.mode == "touch" || result.mode == "view") &&
-                Permission(result.transport, result.mode, result.audio) == SessionState.GetString(Requested, "");
+                (!result.recording || result.capture) && (!result.capture || result.mode == "touch") &&
+                Permission(result.transport, result.mode, result.audio, result.capture, result.recording) == SessionState.GetString(Requested, "");
         }
 
         internal static Result VerifiedSession()
@@ -180,7 +193,7 @@ namespace PlayLink
             StartConfigured(transport, viewOnly, false);
 
         public static bool StartConfigured(string transport, bool viewOnly, bool gameAudio,
-            string readyObject = "", bool requireSignal = false)
+            string readyObject = "", bool requireSignal = false, bool allowCapture = false)
         {
             if (Active) return false;
             if (EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling ||
@@ -210,24 +223,32 @@ namespace PlayLink
                 SessionState.SetString(Started, DateTime.UtcNow.Ticks.ToString());
                 Directory.CreateDirectory(FileAt(""));
                 var mode = viewOnly ? "view" : "touch";
-                SessionState.SetString(Requested, Permission(transport, mode, gameAudio));
+                bool capture = allowCapture && !viewOnly;
+                string encoder = capture ? EncoderExecutable : "";
+                bool recording = encoder.Length != 0;
+                SessionState.SetString(Requested, Permission(transport, mode, gameAudio, capture, recording));
                 SessionState.SetString(Target, readyObject?.Trim() ?? "");
                 SessionState.SetBool(Manual, requireSignal);
                 SessionState.EraseBool(Signalled);
                 GameReady = false;
                 stableSince = 0;
                 using (var editor = Process.GetCurrentProcess())
-                using (var relay = Process.Start(new ProcessStartInfo
                 {
-                    FileName = node,
-                    WorkingDirectory = Root,
-                    Arguments = "\"" + script + "\" run --id " + id + " --owner-pid " + editor.Id +
-                        " --transport " + transport + " --mode " + mode + (gameAudio ? " --audio" : ""),
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                }))
-                {
-                    if (relay == null) throw new InvalidOperationException();
+                    var start = new ProcessStartInfo
+                    {
+                        FileName = node,
+                        WorkingDirectory = Root,
+                        Arguments = "\"" + script + "\" run --id " + id + " --owner-pid " + editor.Id +
+                            " --transport " + transport + " --mode " + mode + (gameAudio ? " --audio" : "") +
+                            (capture ? " --capture" : "") + (recording ? " --recording" : ""),
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    };
+                    if (recording) start.EnvironmentVariables["PLAYLINK_FFMPEG"] = encoder;
+                    using (var relay = Process.Start(start))
+                    {
+                        if (relay == null) throw new InvalidOperationException();
+                    }
                 }
                 return true;
             }
@@ -279,6 +300,7 @@ namespace PlayLink
         {
             switch (code)
             {
+                case "encoder": return "Choose a working FFmpeg executable in Tools > PlayLink.";
                 case "node": return "Install Node.js 22 or newer.";
                 case "route": return "Check Tailscale, a paired phone and the selected transport.";
                 case "bind": return "Could not bind the private relay. Check for a session using this port.";

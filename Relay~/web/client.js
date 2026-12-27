@@ -54,6 +54,7 @@ function show(next) {
   if (state === 'playing') {
     // Remove even the last bitmap before the page can be cached or redisplayed.
     stage.hidden = true;
+    capture?.reset();
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     byId('lobby').hidden = false;
     stopAudio();
@@ -128,8 +129,13 @@ function connect() {
   connection.onmessage = ({ data }) => {
     if (socket !== connection) return;
     if (typeof data !== 'string') {
-      // PLA1 is independent of the acknowledged JPEG stream.
-      if (data.byteLength >= 4 && new DataView(data).getUint32(0) === 0x504c4131) {
+      // Audio (PLA1) and previews (PLM1) never use the live JPEG ACK slot.
+      const tag = data.byteLength >= 4 ? new DataView(data).getUint32(0) : 0;
+      if (tag === 0x504c4d31) {
+        capture?.media(new Uint8Array(data, 4));
+        return;
+      }
+      if (tag === 0x504c4131) {
         if (data.byteLength === 644) playAudio(new DataView(data));
         return;
       }
@@ -142,7 +148,7 @@ function connect() {
     }
     let status;
     try { status = JSON.parse(data); } catch { return; }
-    if (status?.type !== 'status') return;
+    if (status?.type !== 'status') return capture?.message(status);
     if (status.state === 'ended' || status.state === 'expired') {
       invitation = '';
       show(status.state);
@@ -165,6 +171,7 @@ function connect() {
     show(status.state);
     sound.hidden = state !== 'playing' || status.audio !== true || !AudioEngine;
     if (sound.hidden) stopAudio();
+    capture?.configure(status);
     updateStats();
     busy = state === 'busy';
     if (busy) scheduleRetry();
@@ -195,6 +202,7 @@ function stopAudio() {
   const old = player;
   player = null;
   sound.setAttribute('aria-pressed', 'false');
+  capture?.updateAudio();
   if (old.active) send({ type: 'audio', active: false });
   old.output?.disconnect();
   old.context.onstatechange = null;
@@ -220,6 +228,7 @@ sound.onclick = async () => {
     request.active = true;
     sound.setAttribute('aria-pressed', 'true');
     send({ type: 'audio', active: true });
+    capture?.updateAudio();
   } catch {
     if (!request || request === player) {
       stopAudio();
@@ -323,7 +332,7 @@ window.addEventListener('resize', fit);
 
 // Keep the IDs small and stable across drags. Ignore starts in the letterbox.
 function pointer(event) {
-  if (stage.hidden || mode !== 'touch' || state !== 'playing' || hidden()) return;
+  if (stage.hidden || mode !== 'touch' || state !== 'playing' || hidden() || capture?.open()) return;
   const phase = {
     pointerdown: 'down', pointermove: 'move', pointerup: 'up',
     pointercancel: 'cancel', lostpointercapture: 'cancel'
@@ -477,4 +486,15 @@ window.addEventListener('hashchange', () => {
   connect();
 });
 byId('retry').onclick = () => { show('connecting'); connect(); };
+const capture = window.PlayLinkCapture?.({
+  send,
+  ready: () => !stage.hidden && !hidden() && mode === 'touch' && state === 'playing' &&
+    socket?.readyState === WebSocket.OPEN,
+  listening: () => player?.active === true,
+  // The relay may still be buffering game audio for an armed replay.
+  muteLive: muted => { if (player?.output?.gain) player.output.gain.value = muted ? 0 : 1; },
+  flipped: () => canvas.classList.contains('flipped'),
+  metrics: () => ({ width: canvas.width, height: canvas.height, fps }),
+  opening: () => { setPanel(false); if (contacts.size) resetInput(); }
+});
 connect();

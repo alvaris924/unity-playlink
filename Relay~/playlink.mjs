@@ -1,7 +1,8 @@
 // Unity starts one supervisor for an explicitly requested Play Mode session.
 // All control files stay inside that project's ignored Library directory.
-import { existsSync, readdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync, writeFileSync, statSync, accessSync, constants } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { homedir } from 'node:os';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chooseRoute, serve } from './lib/local.mjs';
@@ -29,10 +30,10 @@ function inspect(command) {
   if (command === 'stop' && !existsSync(stop))
     writeFileSync(stop, '', { flag:'wx' });
   if (existsSync(stop)) return { state:'stopping' };
-  const { state, mode, transport, audio, viewer, expires, fps, maxEdge, quality } = status;
+  const { state, mode, transport, audio, capture, recording, viewer, expires, fps, maxEdge, quality } = status;
   const bridge = read(join(dir,'bridge.json'));
   if (!matches(bridge,status,id)) return {state:'unverified'};
-  const info = {state, mode, transport, audio, viewer, fps, maxEdge, quality, expires:new Date(expires).toISOString()};
+  const info = {state, mode, transport, audio, capture, recording, viewer, fps, maxEdge, quality, expires:new Date(expires).toISOString()};
   if (command === 'link' && state === 'ready') {
     const invite = read(join(dir,'invite.json'));
     if (!matches(invite,status,id) || existsSync(stop)) return {state:'unverified'};
@@ -61,9 +62,20 @@ async function run(options) {
     const route = await chooseRoute(options.transport);
     if (cancelled()) return;
     code = 'bind';
-    const permissions = {id:options.id, mode:options.mode, transport:route.kind, audio:options.audio === true};
+    const capture = options.capture === true && options.mode === 'touch';
+    const recording = capture && options.recording === true;
+    const ffmpeg = recording ? process.env.PLAYLINK_FFMPEG : undefined;
+    const saveDirectory = join(homedir(), 'Videos', 'PlayLink');
+    if (recording) {
+      code = 'encoder';
+      if (!ffmpeg || !isAbsolute(ffmpeg) || !statSync(ffmpeg).isFile()) return;
+      accessSync(ffmpeg, constants.X_OK);
+      code = 'bind';
+    }
+    const permissions = {id:options.id, mode:options.mode, transport:route.kind,
+      audio:options.audio === true, capture, recording};
     relay = await startRelay({...route.options, mode:permissions.mode, audio:permissions.audio, project:'PlayLink',
-      fps:24, warmup:true, onEnd:stop});
+      fps:24, warmup:true, onEnd:stop, capture, ffmpeg, saveDirectory});
     code = 'serve';
     closeServe = await serve(route, relay.phonePort, stop);
     if (cancelled()) return;
@@ -111,7 +123,7 @@ async function run(options) {
 
 try {
   const {values, positionals} = parseArgs({allowPositionals:true, options:{
-    audio:{type:'boolean'}, id:{type:'string'}, 'owner-pid':{type:'string'}, mode:{type:'string'}, transport:{type:'string'}
+    capture:{type:'boolean'}, recording:{type:'boolean'}, audio:{type:'boolean'}, id:{type:'string'}, 'owner-pid':{type:'string'}, mode:{type:'string'}, transport:{type:'string'}
   }});
   const [command = 'status'] = positionals;
   if (positionals.length > 1) throw Error();

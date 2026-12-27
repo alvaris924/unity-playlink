@@ -3,7 +3,10 @@ import net from 'node:net';
 import { readFileSync } from 'node:fs';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { isAbsolute } from 'node:path';
 import { adaptiveQuality } from './quality.mjs';
+import { createCapture } from './capture.mjs';
+import { createRecorder } from './recorder.mjs';
 
 const require = createRequire(import.meta.url);
 process.env.WS_NO_BUFFER_UTIL = '1';
@@ -18,6 +21,9 @@ function read(name) {
 const page = new Map([
   ['/play/', ['text/html', read('index.html')]],
   ['/play/style.css', ['text/css', read('style.css')]],
+  ['/play/share.css', ['text/css', read('share.css')]],
+  ['/play/share.js', ['text/javascript', read('share.js')]],
+  ['/play/capture.js', ['text/javascript', read('capture.js')]],
   ['/play/client.js', ['text/javascript', read('client.js')]]
 ]);
 function reply(res, status, type = 'text/plain', body = '', socketOrigin = '') {
@@ -25,7 +31,7 @@ function reply(res, status, type = 'text/plain', body = '', socketOrigin = '') {
     'Content-Type': type + '; charset=utf-8',
     'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
-    'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' " + socketOrigin + "; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src blob:; connect-src 'self' " + socketOrigin + "; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
   });
   res.end(body);
 }
@@ -48,6 +54,7 @@ function same(a, b) {
 // 16-bit mono PCM at 16 kHz. The length prefix excludes its own four bytes.
 const audioTag = Buffer.from('PLA1');
 const audioLength = audioTag.length + 320 * 2;
+const mediaTag = Buffer.from('PLM1');
 function parsePackets(socket, key, attach, frame, sound) {
   let header = Buffer.alloc(4), target = header, offset = 0, paired = false;
   socket.setNoDelay(true);
@@ -86,7 +93,8 @@ function parsePackets(socket, key, attach, frame, sound) {
 
 export async function startRelay({
   ip, port = 4817, mode = 'touch', project, fps = 24,
-  publicOrigin, authorize, warmup = false, onEnd, audio = false, clock = () => performance.now()
+  publicOrigin, authorize, warmup = false, onEnd, audio = false, clock = () => performance.now(),
+  capture = false, ffmpeg, saveDirectory
 }) {
   // The launcher selects this PC's Tailscale address. Never listen on all interfaces.
   const loopback = ip === '127.0.0.1';
@@ -112,13 +120,38 @@ export async function startRelay({
   const wss = new WebSocketServer({ noServer:true, maxPayload:2048, maxFragments:32, perMessageDeflate:false });
   const video = adaptiveQuality(fps);
   const audioAllowed = audio === true;
+  const captureAllowed = capture === true && mode === 'touch';
+  const recording = captureAllowed && typeof ffmpeg === 'string' && isAbsolute(ffmpeg);
   let viewer, editor, timer, waitingAck = null, seen = false, lastFrame = null;
   let frameReady = false, ended = false, audioActive = false;
-  const settings = () => ({project, mode, audio:audioAllowed, ...video.profile});
+  const settings = () => ({project, mode, audio:audioAllowed, capture:captureAllowed, recording, ...video.profile});
   const status = () => ({ ...settings(), audioActive, editor:!!editor, viewer:!!viewer, frameReady, ended,
     lastFrameMs:lastFrame !== null && viewer && editor ? Math.round(clock()-lastFrame) : null });
   const send = (ws, data) => { if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data)); };
   const notify = () => send(viewer,{type:'status', state:editor ? 'playing':'waiting', ...settings()});
+  const captures = captureAllowed ? createCapture({
+    clock, saveDirectory, recorder:recording ? createRecorder({clock,ffmpeg}) : undefined,
+    send:message=>send(viewer,message),
+    deliver(header, media) {
+      // Never expose a file URL. Queue the header and all tagged payloads on
+      // this authenticated connection in the same turn, with no interleaving.
+      const target = viewer;
+      if (ended || !seen || !editor || target?.readyState !== WebSocket.OPEN ||
+          target.previewDeadline || target.bufferedAmount > 256*1024) return false;
+      target.previewDeadline = clock()+120000;
+      send(target,header);
+      for (const [index,bytes] of media.entries()) {
+        target.send(Buffer.concat([mediaTag,bytes]), {binary:true}, failure=>{
+          if (failure) return target.terminate();
+          if (index === media.length-1) {
+            target.previewDeadline = 0;
+            if (viewer === target && waitingAck !== null) waitingAck = clock();
+          }
+        });
+      }
+      return true;
+    }
+  }) : undefined;
   function forward(data) {
     if (!editor || editor.destroyed) return;
     if (editor.writableLength > 32768) return editor.destroy();
@@ -131,6 +164,7 @@ export async function startRelay({
   }
   function release() {
     viewer = undefined;
+    captures?.reset();
     waitingAck = lastFrame = null;
     seen = false;
     setAudio(false);
@@ -154,6 +188,7 @@ export async function startRelay({
       peers.delete(socket);
       if (editor !== socket) return;
       editor = undefined;
+      captures?.reset();
       waitingAck = lastFrame = null;
       seen = frameReady = audioActive = false;
       video.reset();
@@ -173,6 +208,7 @@ export async function startRelay({
       }
       if (viewer?.readyState !== WebSocket.OPEN || waitingAck !== null || viewer.bufferedAmount > 0) return;
       waitingAck = lastFrame = clock();
+      captures?.sent(jpeg);
       viewer.send(jpeg, {binary:true});
     }, pcm => {
       // Audio never takes the frame ACK slot. Drop it instead of growing a
@@ -181,14 +217,22 @@ export async function startRelay({
           viewer?.readyState !== WebSocket.OPEN || viewer.bufferedAmount > 0 ||
           (waitingAck !== null && clock()-waitingAck >= 250)) return;
       viewer.send(pcm, {binary:true});
+      captures?.sound(pcm.subarray(audioTag.length));
     });
   });
   source.maxConnections = 6;
   wss.on('connection', ws => {
     const deadline = setTimeout(() => ws.terminate(), 4500);
-    let alive = true, count = 0, window = Date.now();
+    let alive = true, count = 0, captureCount = 0, window = Date.now();
     ws.on('pong', () => {alive = true;});
     ws.check = () => {
+      // A ping sent behind a large MP4 cannot be answered until it drains.
+      // Still bound the transfer lifetime if the viewer disappears mid-write.
+      if (ws.previewDeadline) {
+        if (clock() >= ws.previewDeadline) return ws.terminate();
+        alive = true;
+        return;
+      }
       if (!alive || (viewer === ws && waitingAck !== null && clock()-waitingAck > 12000)) return ws.terminate();
       alive = false;
       if (ws.readyState === WebSocket.OPEN) ws.ping();
@@ -201,7 +245,7 @@ export async function startRelay({
     });
     ws.on('message', (buf, binary) => {
       if (ended || ws.readyState !== WebSocket.OPEN) return;
-      if (Date.now()-window > 1000) { count = 0; window = Date.now(); }
+      if (Date.now()-window > 1000) { count = captureCount = 0; window = Date.now(); }
       if (binary || ++count > 1800) return ws.terminate();
       let m;
       try { m = JSON.parse(buf.toString()); } catch { return ws.terminate(); }
@@ -222,7 +266,9 @@ export async function startRelay({
       if (m.type === 'ack' && waitingAck !== null) {
         const elapsed = clock() - waitingAck;
         waitingAck = null;
-        if (m.displayed === undefined || m.displayed === true) {
+        const displayed = m.displayed === undefined || m.displayed === true;
+        captures?.acknowledged(displayed);
+        if (displayed) {
           seen = true;
           const profile = video.displayed(elapsed);
           if (profile) {
@@ -238,16 +284,27 @@ export async function startRelay({
         return;
       }
       if (mode === 'view') return;
+      if (m.type === 'capture' && captures) {
+        if (++captureCount > 24) return ws.terminate();
+        captures.command(m,audioActive);
+        return;
+      }
       if (m.type === 'end' && typeof onEnd === 'function') {
         end();
         onEnd();
         return;
       }
-      if (m.type === 'reset') { forward({type:'reset'}); return; }
+      if (m.type === 'reset') {
+        captures?.pointer({phase:'reset'});
+        forward({type:'reset'});
+        return;
+      }
       if (m.type !== 'pointer' || !Number.isInteger(m.id) || m.id<1 || m.id>10 ||
           !['down','move','up','cancel'].includes(m.phase) ||
           ![m.x,m.y].every(v=>Number.isFinite(v) && v>=0 && v<=1)) return;
-      forward({type:'pointer', id:m.id, phase:m.phase, x:m.x, y:m.y});
+      const point = {id:m.id, phase:m.phase, x:m.x, y:m.y};
+      forward({type:'pointer', ...point});
+      captures?.pointer(point);
     });
   });
 
