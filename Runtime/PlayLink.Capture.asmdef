@@ -1,0 +1,6 @@
+{
+  "name": "PlayLink.Capture",
+  "rootNamespace": "PlayLink",
+  "autoReferenced": false,
+  "defineConstraints": [ "UNITY_EDITOR" ]
+}

@@ -1,0 +1,129 @@
+// Unity starts one supervisor for an explicitly requested Play Mode session.
+// All control files stay inside that project's ignored Library directory.
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { chooseRoute, serve } from './lib/local.mjs';
+import { startRelay } from './lib/relay.mjs';
+
+const base = join(process.cwd(), 'Library', 'PlayLink');
+const validId = id => /^[a-f0-9]{32}$/.test(id);
+const minute = 60000;
+const alive = pid => {
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+function read(file) {
+  try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; }
+}
+function write(file, value) {
+  const tmp = file + '.' + process.pid + '.tmp';
+  writeFileSync(tmp, JSON.stringify(value), { mode:0o600, flag:'wx' });
+  renameSync(tmp, file);
+}
+
+function inspect(command) {
+  const sessions = [];
+  for (const id of existsSync(base) ? readdirSync(base) : []) {
+    if (!validId(id)) continue;
+    const dir = join(base, id);
+    const status = read(join(dir, 'status.json'));
+    if (!alive(status?.pid) || !['starting', 'ready'].includes(status.state) ||
+        Date.now() >= status.expires || !existsSync(join(dir, 'bridge.json'))) continue;
+    sessions.push({dir, status});
+  }
+  if (!sessions.length) return { state:'idle' };
+  if (sessions.length !== 1) throw Error('Ambiguous session');
+  const {dir, status} = sessions[0];
+  const stop = join(dir, 'stop');
+  if (command === 'stop' && !existsSync(stop))
+    writeFileSync(stop, '', { flag:'wx' });
+  if (existsSync(stop)) return { state:'stopping' };
+  const { state, mode, transport, viewer, expires } = status;
+  const info = {state, mode, transport, viewer, expires:new Date(expires).toISOString()};
+  if (command === 'link' && state === 'ready')
+    info.url = read(join(dir, 'invite.json'))?.url;
+  return info;
+}
+
+async function run(options) {
+  const owner = Number(options['owner-pid']);
+  if (!validId(options.id) || !alive(owner) || !['touch','view'].includes(options.mode) ||
+      !['local','direct','https'].includes(options.transport)) throw Error('Bad launch parameters');
+  const dir = join(base, options.id);
+  const file = name => join(dir, name);
+  if (!existsSync(dir) || readdirSync(dir).length) throw Error('Session unavailable');
+  let relay, closeServe, stopping = false, code = 'route';
+  const stop = () => { stopping = true; };
+  const cancelled = () => stopping || !alive(owner) || existsSync(file('stop'));
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  try {
+    if (Number(process.versions.node.split('.')[0]) < 22) {
+      code = 'node';
+      return;
+    }
+    const route = await chooseRoute(options.transport);
+    if (cancelled()) return;
+    code = 'bind';
+    relay = await startRelay({...route.options, mode:options.mode, project:'PlayLink',
+      fps:24, warmup:true, onEnd:stop});
+    code = 'serve';
+    closeServe = await serve(route, relay.phonePort, stop);
+    if (cancelled()) return;
+    code = 'startup';
+    const status = {pid:process.pid, state:'starting', viewer:false, transport:route.kind,
+      mode:options.mode, expires:Date.now() + 3 * minute};
+    write(file('status.json'), status);
+    write(file('bridge.json'), {port:relay.editorPort, key:relay.key, mode:options.mode,
+      fps:24, maxEdge:960, quality:70, flipY:true});
+    let attached = false, limit;
+    while (!cancelled()) {
+      const {editor, frameReady, viewer, ended} = relay.status();
+      if (ended || (attached && !editor)) { code = 'closed'; break; }
+      attached ||= editor;
+      if (Date.now() >= status.expires) {
+        code = status.state === 'ready' ? 'expired' : 'timeout';
+        break;
+      }
+      if (status.state === 'starting' && editor && frameReady) {
+        limit = Date.now() + 60 * minute;
+        status.expires = Date.now() + 10 * minute;
+        status.state = 'ready';
+        write(file('invite.json'), {url:relay.url});
+        write(file('status.json'), status);
+      }
+      if (status.viewer !== viewer && status.state === 'ready') {
+        status.viewer = viewer;
+        status.expires = viewer ? limit : Math.min(limit, Date.now() + 5 * minute);
+        write(file('status.json'), status);
+      }
+      await delay(200);
+    }
+    if (stopping || existsSync(file('stop'))) code = 'closed';
+  } catch {
+    // Do not forward OS errors, machine names, account data or paths to logs.
+    process.exitCode = 1;
+  } finally {
+    relay?.end();
+    try { await closeServe?.(); } finally { await relay?.close(); }
+    for (const name of ['bridge.json','invite.json','status.json'])
+      rmSync(file(name), { force:true, maxRetries:3 });
+    write(file('ended.json'), {code});
+  }
+}
+
+try {
+  const {values, positionals} = parseArgs({allowPositionals:true, options:{
+    id:{type:'string'}, 'owner-pid':{type:'string'}, mode:{type:'string'}, transport:{type:'string'}
+  }});
+  const [command = 'status'] = positionals;
+  if (positionals.length > 1) throw Error();
+  if (command === 'run') await run(values);
+  else if (['status','link','stop'].includes(command)) console.log(JSON.stringify(inspect(command)));
+  else throw Error();
+} catch {
+  console.error('PlayLink could not run. Use status, link or stop from your Unity project root.');
+  process.exitCode = 1;
+}
