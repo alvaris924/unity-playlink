@@ -12,7 +12,45 @@ namespace PlayLink
         const int MaxContacts = 10;
         readonly bool[] active = new bool[MaxContacts + 1];
         readonly Vector2[] last = new Vector2[MaxContacts + 1];
-        readonly Touchscreen touch = InputSystem.AddDevice<Touchscreen>("PlayLinkTouch");
+        readonly Touchscreen touch;
+        readonly InputSettings previous;
+        readonly InputSettings temporary;
+        bool disposed;
+
+        public RemoteInput()
+        {
+            // Unity determines whether to disable a pointer as it is added.
+            // Setting runInBackground alone only keeps the game rendering.
+            // Never modify the project's saved InputSettings asset.
+            previous = InputSystem.settings;
+            try
+            {
+                if (previous.backgroundBehavior != InputSettings.BackgroundBehavior.IgnoreFocus ||
+                    previous.editorInputBehaviorInPlayMode != InputSettings.EditorInputBehaviorInPlayMode.AllDeviceInputAlwaysGoesToGameView)
+                {
+                    temporary = UnityEngine.Object.Instantiate(previous);
+                    temporary.hideFlags = HideFlags.HideAndDontSave;
+                    temporary.backgroundBehavior = InputSettings.BackgroundBehavior.IgnoreFocus;
+                    temporary.editorInputBehaviorInPlayMode =
+                        InputSettings.EditorInputBehaviorInPlayMode.AllDeviceInputAlwaysGoesToGameView;
+                    InputSystem.settings = temporary;
+                }
+                touch = InputSystem.AddDevice<Touchscreen>("PlayLinkTouch");
+            }
+            catch
+            {
+                RestoreSettings();
+                throw;
+            }
+        }
+
+        void RestoreSettings()
+        {
+            if (!temporary) return;
+            // A host changing settings while connected takes precedence.
+            if (InputSystem.settings == temporary && previous) InputSystem.settings = previous;
+            UnityEngine.Object.DestroyImmediate(temporary);
+        }
 
         public void Apply(int id, string phase, float x, float y)
         {
@@ -66,8 +104,14 @@ namespace PlayLink
 
         public void Dispose()
         {
+            if (disposed) return;
+            disposed = true;
             try { Reset(); }
-            finally { if (touch.added) InputSystem.RemoveDevice(touch); }
+            finally
+            {
+                try { if (touch.added) InputSystem.RemoveDevice(touch); }
+                finally { RestoreSettings(); }
+            }
         }
     }
 }

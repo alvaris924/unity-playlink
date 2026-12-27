@@ -1,8 +1,8 @@
 {
   "name": "com.playlink.unity",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "displayName": "PlayLink",
-  "description": "Play the Unity Editor's Game View in a browser over Tailscale, with optional virtual touch input. Editor only.",
+  "description": "Private Unity Game View playtests with adaptive video, optional game sound and virtual touch input. Editor only.",
   "unity": "6000.0",
   "keywords": [
     "playtest",
@@ -15,6 +15,8 @@
     "com.unity.inputsystem": "1.14.2",
     "com.unity.modules.imageconversion": "1.0.0",
     "com.unity.modules.jsonserialize": "1.0.0",
-    "com.unity.modules.screencapture": "1.0.0"
+    "com.unity.modules.screencapture": "1.0.0",
+    "com.unity.modules.audio": "1.0.0",
+    "com.unity.modules.ui": "1.0.0"
   }
 }

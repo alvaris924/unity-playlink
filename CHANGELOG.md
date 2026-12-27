@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0
+
+- Keep virtual touch input working when the host Editor is unfocused. Restore local input routing on disconnect.
+- Verify live access, transport and sound permissions before showing an invitation.
+- Wait for a stable scene, an active object or an explicit ready signal.
+- Adapt JPEG quality, resolution and frame rate to displayed frame acknowledgements.
+- Add optional game sound with separate host permission and viewer controls.
+- Clear the browser stream on backgrounding. Keep the invitation in memory only.
+- Remove temporary credentials even when network shutdown fails and check for stale sessions at startup.
+
 ## 0.1.0
 
 - Start and end a browser playtest from the Unity Editor.

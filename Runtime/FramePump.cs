@@ -15,7 +15,8 @@ namespace PlayLink
     {
         bool Tick();
         bool WantsFrame { get; }
-        Task SendAsync(byte[] jpeg, CancellationToken token);
+        int Generation { get; }
+        Task SendAsync(byte[] jpeg, int generation, CancellationToken token);
     }
 
     // Unity needs the component outside an Editor folder to attach it. The
@@ -43,9 +44,7 @@ namespace PlayLink
                 pump.stream = stream;
                 pump.previousBackground = Application.runInBackground;
                 pump.lifetime = CancellationTokenSource.CreateLinkedTokenSource(pump.destroyCancellationToken);
-                pump.interval = 1.0 / fps;
-                pump.maxEdge = maxEdge;
-                pump.quality = quality;
+                pump.SetQuality(fps, maxEdge, quality);
                 pump.flipY = flipY;
                 pump.useAsync = SystemInfo.supportsAsyncGPUReadback;
                 Application.runInBackground = true;
@@ -59,6 +58,15 @@ namespace PlayLink
         }
 
         internal CancellationToken Lifetime => lifetime.Token;
+
+        // Only update scalar targets here. Capture owns texture and pixel buffer
+        // sizes and applies changes after the previous readback and encode.
+        internal void SetQuality(int fps, int edge, int jpegQuality)
+        {
+            interval = 1.0 / Mathf.Clamp(fps, 5, 24);
+            maxEdge = Mathf.Clamp(edge, 320, 960);
+            quality = Mathf.Clamp(jpegQuality, 30, 70);
+        }
 
         internal void Shutdown()
         {
@@ -74,9 +82,9 @@ namespace PlayLink
             {
                 if (stream == null || !stream.Tick()) Shutdown();
             }
-            catch (Exception e)
+            catch (Exception)
             {
-                Debug.LogWarning("[PlayLink] Stream stopped. " + e.Message);
+                Debug.LogWarning("[PlayLink] Stream stopped during the game update.");
                 Shutdown();
             }
         }
@@ -96,6 +104,8 @@ namespace PlayLink
                     nextFrame = now + interval;
                     try
                     {
+                        int generation = stream.Generation;
+                        int jpegQuality = quality;
                         Capture();
                         if (reading)
                         {
@@ -112,12 +122,13 @@ namespace PlayLink
                             }
                             finally { reading = false; }
                         }
-                        if (stream.WantsFrame)
-                            await EncodeAndSendAsync(stream, rgba, (uint)scaled.width, (uint)scaled.height, quality, token);
+                        if (stream.WantsFrame && generation == stream.Generation)
+                            await EncodeAndSendAsync(stream, rgba, (uint)scaled.width, (uint)scaled.height,
+                                jpegQuality, generation, token);
                     }
-                    catch (Exception e) when (!token.IsCancellationRequested)
+                    catch (Exception) when (!token.IsCancellationRequested)
                     {
-                        Debug.LogWarning("[PlayLink] Capture paused for two seconds. " + e.Message);
+                        Debug.LogWarning("[PlayLink] Game View capture failed. Retrying in two seconds.");
                         nextFrame = Time.realtimeSinceStartupAsDouble + 2;
                     }
                 }
@@ -128,7 +139,7 @@ namespace PlayLink
         // One frame can own the pixel buffer at a time. Never queue old frames
         // while the network is slow. Only the thread-safe encoder and socket run here.
         static async Awaitable EncodeAndSendAsync(IGameStream destination, byte[] pixels, uint width,
-            uint height, int quality, CancellationToken token)
+            uint height, int quality, int generation, CancellationToken token)
         {
             await Awaitable.BackgroundThreadAsync();
             try
@@ -137,7 +148,7 @@ namespace PlayLink
                 byte[] jpeg = ImageConversion.EncodeArrayToJPG(pixels,
                     GraphicsFormat.R8G8B8A8_UNorm, width, height, 0, quality);
                 if (jpeg != null && jpeg.Length > 0 && !token.IsCancellationRequested)
-                    await destination.SendAsync(jpeg, token).ConfigureAwait(false);
+                    await destination.SendAsync(jpeg, generation, token).ConfigureAwait(false);
             }
             finally { await Awaitable.MainThreadAsync(); }
         }
@@ -224,7 +235,7 @@ namespace PlayLink
             finally
             {
                 try { if (pending && !readback.done) readback.WaitForCompletion(); }
-                catch (Exception e) { Debug.LogWarning("[PlayLink] Readback stopped. " + e.Message); }
+                catch (Exception) { Debug.LogWarning("[PlayLink] Readback stopped."); }
                 Release(ref screen);
                 Release(ref scaled);
                 if (fallback) DestroyImmediate(fallback);
