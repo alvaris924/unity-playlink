@@ -33,7 +33,8 @@ namespace PlayLink
         static double nextUpdate;
         static bool initialized;
         static string message;
-        static int lastScene, firstFrame, sceneCount;
+        static Scene lastScene;
+        static int firstFrame, sceneCount;
         static double stableSince;
         internal static bool GameReady { get; private set; }
         internal static bool WaitingForGame => Active && State == "streaming" && !GameReady;
@@ -137,9 +138,9 @@ namespace PlayLink
             // With no project signal, require an active presentation and a stable
             // loaded scene over real time AND advancing frames (also at timeScale 0).
             double now = EditorApplication.timeSinceStartup;
-            if (lastScene != scene.handle || sceneCount != SceneManager.sceneCount || stableSince == 0)
+            if (lastScene != scene || sceneCount != SceneManager.sceneCount || stableSince == 0)
             {
-                lastScene = scene.handle;
+                lastScene = scene;
                 sceneCount = SceneManager.sceneCount;
                 stableSince = now;
                 firstFrame = Time.frameCount;
