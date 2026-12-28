@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Compile on Unity 6000.6, where the implicit int-to-SceneHandle conversion is obsolete: track the last scene as a Scene instead of its raw handle.
+
 ## 0.3.0
 
 - Add host-approved screenshots, opt-in 30-second replay and manual MP4 recording for touch sessions. Video needs a local FFmpeg installation.
